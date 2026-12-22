@@ -13,7 +13,7 @@ const arr=(a,n)=>Array.isArray(a)?a.slice(0,n):[];
 const color=(c,d)=>/^#[0-9a-f]{6}$/i.test(c)?c:d;
 const part=(shape,name,w,h,d,x=0,y=h/2,z=0,c='#57aead')=>({id:uid(),shape,name,w,h,d,x,y,z,rx:0,ry:0,rz:0,color:c,note:'',link:''});
 const step=(name='')=>({id:uid(),name,test:'',fallback:'',dep:'',done:false});
-const blank=(name='Untitled invention')=>({id:uid(),name,unit:'in',notes:'',parts:[],steps:[],strokes:[]});
+const blank=(name='Untitled invention')=>({id:uid(),name,unit:'in',notes:'',parts:[],steps:[],strokes:[],sketchPlane:'front'});
 function clean(raw){
  if(!raw||typeof raw!=='object'||typeof raw.name!=='string'||!Array.isArray(raw.parts)||!Array.isArray(raw.steps)||!Array.isArray(raw.strokes))throw Error('Not a Workshop project.');
  const p=blank(str(raw.name,100)||'Untitled invention');p.unit=Object.hasOwn(units,raw.unit)?raw.unit:'in';p.notes=str(raw.notes);
@@ -21,7 +21,7 @@ function clean(raw){
  p.parts=arr(raw.parts,250).filter(a=>a&&shapes.includes(a.shape)).map(a=>{
   const b=part(a.shape,str(a.name,100)||a.shape,...['w','h','d'].map(k=>clamp(finite(a[k],25.4),.1,1e6)));
   for(const k of ['x','y','z','rx','ry','rz'])b[k]=coord(a[k]);
-  b.color=color(a.color,b.color);b.note=str(a.note);b.link=a.link;b.profile=a.profile;b.support=a.support;
+  b.color=color(a.color,b.color);b.note=str(a.note);b.link=a.link;b.profile=a.profile;b.support=a.support;b.cylinderAxis=a.cylinderAxis==='z'?'z':'y';
   ids.set(a.id,b.id);return b;
  });
  p.parts.forEach(a=>{a.link=ids.get(a.link)||'';a.support=ids.get(a.support)||'';});
@@ -41,6 +41,14 @@ function clean(raw){
   return s;
  }).filter(a=>a.points.length);
  p.parts.forEach(a=>a.profile=strokeIds.get(a.profile)||'');
+ if(raw.sketchPlane!=='front'){
+  // Older projects drew linked parts from above. Keep saved models unchanged;
+  // only transition each linked outline to its front elevation.
+  const linked=new Map(p.parts.filter(a=>a.profile).map(a=>[a.profile,a]));
+  p.strokes=p.strokes.map(s=>{
+   const a=linked.get(s.id);return a?frontOutline({...s,tool:'rect'},a):s;
+  });
+ }
  return p;
 }
 function cyclic(steps,id,dep){
@@ -133,15 +141,31 @@ function profileBounds(s){
  return {x:(x1+x2)/2,z:(y1+y2)/2,w:Math.abs(x2-x1),d:Math.abs(y2-y1)};
 }
 function getProfile(id){return id?p.strokes.find(s=>s.id===id&&profileTool(s)):undefined;}
+// Canvas vertical coordinates grow downward; model Y grows up. Depth is independent.
 function matchPartToSketch(a,s){
  const b=profileBounds(s);
- a.w=clamp(b.w*MM_PER_PX,.1,1e6);a.d=clamp(b.d*MM_PER_PX,.1,1e6);
- a.x=b.x*MM_PER_PX;a.z=b.z*MM_PER_PX;
+ a.w=clamp(b.w*MM_PER_PX,.1,1e6);a.h=clamp(b.d*MM_PER_PX,.1,1e6);
+ a.x=b.x*MM_PER_PX;a.y=-b.z*MM_PER_PX;
+}
+function frontOutline(s,a){
+ const x=a.x/MM_PER_PX,v=-a.y/MM_PER_PX,w=a.w/MM_PER_PX,h=a.h/MM_PER_PX;
+ return {...s,points:[[x-w/2,v-h/2,.5],[x+w/2,v+h/2,.5]]};
 }
 function matchSketchToPart(a){
  const s=getProfile(a.profile);if(!s)return;
- const x=a.x/MM_PER_PX,z=a.z/MM_PER_PX,w=a.w/MM_PER_PX,d=a.d/MM_PER_PX;
- p.strokes=p.strokes.map(b=>b===s?{...s,points:[[x-w/2,z-d/2,.5],[x+w/2,z+d/2,.5]]}:b);
+ p.strokes=p.strokes.map(b=>b===s?frontOutline(s,a):b);
+}
+function linkTouching(candidates){
+ for(const a of candidates){
+  if(Math.abs(a.rx)>.001||Math.abs(a.rz)>.001){a.support='';continue;}
+  const base=a.y-halfY(a);
+  const overlap=(c,n,w,v)=>Math.abs(c-n)<(w+v)/2-.001;
+  const below=p.parts.filter(b=>b!==a&&b.y<a.y&&Math.abs(b.rx)<.001&&Math.abs(b.rz)<.001&&
+   overlap(a.x,b.x,a.w,b.w)&&overlap(a.z,b.z,a.d,b.d)&&
+   Math.abs(base-(b.y+halfY(b)))<.02)
+   .sort((b,c)=>c.w*c.d-b.w*b.d)[0];
+  a.support=below?.id||'';
+ }
 }
 function selectPart(a){
  selected=a?.id||'';selectedProfile=getProfile(a?.profile)?.id||'';moreProfiles.clear();
@@ -165,36 +189,25 @@ $('multiPick').onchange=()=>{
  paintSketch();
 };
 function linkedPart(s){return s?.id?p.parts.find(a=>a.profile===s.id):undefined;}
-function modelProfiles(stack){
+function modelProfiles(){
  const profiles=picked().filter(s=>{const b=profileBounds(s);return b.w>=2&&b.d>=2;});
- if(!profiles.length||(stack&&profiles.length<2))return;
+ if(!profiles.length)return;
  if(p.parts.length+profiles.filter(s=>!linkedPart(s)).length>250){message('Not enough room for the selected shapes.');return;}
+ const added=[];
  const items=profiles.map(s=>{
   let a=linkedPart(s);if(a)return a;
-  const kind=s.tool==='rect'?'box':'cylinder';
-  const title=s.tool==='rect'?'Sketch box':'Sketch cylinder';
+  const kind=s.tool==='rect'?'box':'cylinder', title=s.tool==='rect'?'Sketch box':'Sketch cylinder';
   let number=1;while(p.parts.some(b=>b.name===title+' '+number))number++;
-  a=part(kind,title+' '+number,1,1,1,0,.5,0,s.color);
-  a.profile=s.id;matchPartToSketch(a,s);p.parts.push(a);return a;
+  a=part(kind,title+' '+number,1,1,1,0,0,0,s.color);
+  a.profile=s.id;a.cylinderAxis=kind==='cylinder'?'z':'y';matchPartToSketch(a,s);
+  // Start with solid depth behind the common front plane (Z=0).
+  a.d=Math.abs(a.w-a.h)/Math.max(a.w,a.h)<.035?a.w:Math.max(2,Math.min(a.w,a.h)*.55);
+  a.z=-a.d/2;p.parts.push(a);added.push(a);return a;
  });
- if(stack){
-  snapUndo();items.sort((a,b)=>b.w*b.d-a.w*a.d);
-  const [first]=items, x=first.x,z=first.z, base=first.support?0:first.y-first.h/2;
-  // Detach the batch before establishing the new support order.
-  for(const a of items)a.support='';
-  let y=base;
-  items.forEach((a,i)=>{
-   a.x=x;a.z=z;if(a.h<=1.01)a.h=Math.max(2,Math.min(a.w,a.d)*.23);
-   a.y=y+a.h/2;a.rx=0;a.rz=0;
-   a.support=items[i-1]?.id||'';y+=a.h;
-   matchSketchToPart(a);
-  });
-  settleStacks();
- }
+ if(added.length)linkTouching(p.parts.filter(a=>getProfile(a.profile)));
  save();selectPart(items[0]);setPane('model');fitModel(items);
 }
-$('pullInto').onclick=()=>modelProfiles(false);
-$('stackParts').onclick=()=>modelProfiles(true);
+$('pullInto').onclick=modelProfiles;
 function setPane(next){
  pane=next;document.querySelectorAll('.tabs button').forEach(a=>a.setAttribute('aria-pressed',String(a.dataset.pane===pane)));
  for(const k of ['sketch','model','build'])$(k).hidden=k!==pane;
@@ -215,7 +228,7 @@ function renderInspector(){
  if(!p.parts.length){paragraph(root,'Add a primitive above to start blocking out an idea.');return;}
  const a=p.parts.find(b=>b.id===selected)||p.parts[0];selected=a.id;
  selectField(root,'Selected part',p.parts.map(b=>[b.id,b.name]),a.id,v=>{selectPart(p.parts.find(b=>b.id===v));renderInspector();paintModel();});
- if(getProfile(a.profile))control(root,'Show footprint in Sketch',()=>setPane('sketch'));
+ if(getProfile(a.profile))control(root,'Show front outline in Sketch',()=>{selectPart(a);setPane('sketch');});
  if(a.support)paragraph(root,'Stacked on '+(p.parts.find(b=>b.id===a.support)?.name||'a part')+'. Edit Y to detach.','hint');
  const name=field(root,'Name',a.name,v=>{a.name=v;save();});name.onchange=()=>{a.name=a.name.trim()||a.shape;renderInspector();save();};
  const measurements=(label,keys,names,convert,isSize)=>{
@@ -224,7 +237,7 @@ function renderInspector(){
    if(el.value===''){el.value=+(a[k]/convert).toFixed(4);return;}
    const n=clamp(finite(v*convert,a[k]),isSize ? .1 : -1e6,1e6);
    if(k==='h'&&getProfile(a.profile))adjustHeight(a,n);else {a[k]=n;if(k==='y'){a.support='';settleStacks();}}
-   if(['w','d','x','z'].includes(k))matchSketchToPart(a);
+   if(['w','h','x','y'].includes(k))matchSketchToPart(a);
    if(['w','h','d','rx','ry','rz'].includes(k))settleStacks();
    el.value=+(a[k]/convert).toFixed(4);save();paintModel();
   },{number:true,min:isSize?.1/convert:undefined}));
@@ -306,10 +319,9 @@ function paintSketch(){
  if(guides.z!==undefined){const y=oy+guides.z*v2.z;path(g,[[0,y],[w,y]]);g.stroke();}
  g.setLineDash([]);
  const dim=s?profileBounds(s):null, u=units[p.unit];
- $('sketchTag').textContent=(dim?[dim.w,dim.d].map(v=>+(v*MM_PER_PX/u).toFixed(3)).join(' × ')+' '+p.unit+' · ':'')+'GRID · '+ +(gridIn*25.4/u).toFixed(3)+' '+p.unit;
- $('sketchHelp').textContent=selection.length>1?selection.length+' shapes selected. Pull separately or stack largest to smallest.':s?(linkedPart(s)?'Linked footprint. Move it in Sketch, or open its 3D part.':'Shape selected. Pull it into 3D.'):'Draw a box, square or ellipse to start a 3D part.';
+ $('sketchTag').textContent=(dim?[dim.w,dim.d].map(v=>+(v*MM_PER_PX/u).toFixed(3)).join(' × ')+' '+p.unit+' · ':'')+'FRONT X →  Y ↑ · GRID '+ +(gridIn*25.4/u).toFixed(3)+' '+p.unit;
+ $('sketchHelp').textContent=selection.length>1?selection.length+' shapes selected. Their height and spacing carry into 3D.':s?(linkedPart(s)?'Linked front outline. Move it in Sketch, or open its 3D part.':'Shape selected. Pull it into 3D.'):'Draw a box, square or ellipse to start a 3D part.';
  $('pullInto').disabled=!selection.length;
- $('stackParts').disabled=selection.length<2;
  $('clearPick').disabled=!selection.length;
  $('pullInto').textContent=selection.length>1?'Pull '+selection.length+' into 3D':linkedPart(s)?'Open in 3D':'Pull into 3D';
  $('undo').disabled=!undoStack.length;
@@ -334,7 +346,8 @@ function snapUndo(){
  undoStack.push(p.strokes.slice());if(undoStack.length>35)undoStack.shift();
 }
 $('undo').onclick=()=>{if(undoStack.length){
- p.strokes=undoStack.pop();for(const a of p.parts){const s=getProfile(a.profile);if(s)matchPartToSketch(a,s);}
+ p.strokes=undoStack.pop();const linked=p.parts.filter(a=>getProfile(a.profile));
+ for(const a of linked)matchPartToSketch(a,getProfile(a.profile));linkTouching(linked);
  save();paintSketch();
 }};
 $('in').onclick=()=>sketchZoom(1.25);$('out').onclick=()=>sketchZoom(.8);$('resetZoom').onclick=fitSketch;
@@ -453,7 +466,10 @@ function finishStroke(e,cancelled=false){
   if(profileTool(stroke)&&stroke.points.length>1){const b=profileBounds(stroke);if(b.w>=2&&b.d>=2)pickProfiles($('multiPick').checked?[...picked(),stroke]:[stroke]);}
   snapUndo();p.strokes.push(stroke);save();
  }
- else if(gesture?.erased||gesture?.moved)save();
+ else if(gesture?.erased||gesture?.moved){
+  if(gesture.moved)linkTouching(p.parts.filter(a=>getProfile(a.profile)));
+  save();
+ }
  else if(!cancelled&&gesture?.mode==='select'&&gesture.source){
   if(gesture.toggleOff)pickProfiles(picked().filter(s=>s.id!==gesture.source.id));
   else if(gesture.collapse)pickProfiles([gesture.source]);
@@ -485,7 +501,7 @@ function settleStacks(){
  function visit(a){
   if(seen.has(a.id))return;seen.add(a.id);
   const below=m.get(a.support);
-  if(below){visit(below);a.y=below.y+halfY(below)+halfY(a);}
+  if(below){visit(below);const y=below.y+halfY(below)+halfY(a);if(a.y!==y){a.y=y;matchSketchToPart(a);}}
  }
  for(const a of p.parts)visit(a);
 }
@@ -501,10 +517,12 @@ function makeMesh(kind){
  return {vertices,polys};
 }
 const meshes=Object.fromEntries(shapes.map(k=>[k,makeMesh(k)]));
+const frontCylinder={vertices:meshes.cylinder.vertices.map(([x,y,z])=>[x,z,-y]),polys:meshes.cylinder.polys};
+const meshFor=a=>a.shape==='cylinder'&&a.cylinderAxis==='z'?frontCylinder:meshes[a.shape];
 function fitModel(focus){
  if(!p.parts.length){camera={yaw:-.66,pitch:.5,zoom:1,cx:0,cy:25,cz:0};paintModel();return;}
  const box=[Infinity,Infinity,Infinity,-Infinity,-Infinity,-Infinity];
- for(const a of focus?(Array.isArray(focus)?focus:[focus]):p.parts)for(const v of meshes[a.shape].vertices){
+ for(const a of focus?(Array.isArray(focus)?focus:[focus]):p.parts)for(const v of meshFor(a).vertices){
   const q=transform(v,a);for(let i=0;i<3;i++){box[i]=Math.min(box[i],q[i]);box[i+3]=Math.max(box[i+3],q[i]);}
  }
  const c=$('scene'),w=c.clientWidth||620,h=c.clientHeight||420;
@@ -535,7 +553,7 @@ function paintModel(){
  g.restore();
  const faces=[];
  for(const a of p.parts){
-  const {vertices,polys}=meshes[a.shape];
+  const {vertices,polys}=meshFor(a);
   const q=vertices.map(v=>project(transform(v,a)));
   for(const [i,poly] of polys.entries()){
    const pts=poly.map(j=>q[j]);let area=0;for(let j=0;j<pts.length;j++){const k=(j+1)%pts.length;area+=pts[j][0]*pts[k][1]-pts[k][0]*pts[j][1];}
@@ -581,7 +599,7 @@ scene.onpointerup=e=>{
 };
 scene.onpointercancel=scene.onlostpointercapture=()=>{sceneDrag=null;};
 scene.addEventListener('wheel',e=>{e.preventDefault();modelZoom(Math.exp(-e.deltaY*.002));},{passive:false});
-$('modelOut').onclick=()=>modelZoom(.8);$('modelIn').onclick=()=>modelZoom(1.25);$('modelHome').onclick=fitModel;
+$('modelOut').onclick=()=>modelZoom(.8);$('modelIn').onclick=()=>modelZoom(1.25);$('modelHome').onclick=()=>fitModel();$('modelFront').onclick=()=>{fitModel();camera.yaw=0;camera.pitch=0;paintModel();};
 function adjustHeight(a,h){const base=a.y-halfY(a);a.h=clamp(h,.1,1e6);a.y=base+halfY(a);settleStacks();}
 function chosen(){return p.parts.find(a=>a.id===selected);}
 const faceDefs=[
@@ -634,7 +652,7 @@ function paintHandles(a,project,g,w,h){
  const taken=[];
  for(const f of faceDefs){
   const r=controls.get(f.key), el=r.el;
-  if(!a||(!['box','plane'].includes(a.shape)&&!['yp','yn'].includes(f.key))){
+  if(!a||(!['box','plane'].includes(a.shape)&&!(a.shape==='cylinder'&&a.cylinderAxis==='z'?['zp','zn']:['yp','yn']).includes(f.key))){
    el.hidden=true;continue;
   }
   const normal=rotate(f.axis,a);
@@ -673,7 +691,7 @@ function paintHandles(a,project,g,w,h){
 $('matchHeight').onclick=()=>{
  const a=chosen();if(!a)return;
  if(Math.abs(a.w-a.d)/Math.max(a.w,a.d)<.035){a.d=a.w;matchSketchToPart(a);}
- adjustHeight(a,a.w);save();renderInspector();paintModel();
+ adjustHeight(a,a.w);matchSketchToPart(a);save();renderInspector();paintModel();
 };
 const observer=new ResizeObserver(()=>{if(pane==='model')paintModel();else if(pane==='sketch')paintSketch();});
 observer.observe($('sketch'));observer.observe($('model'));
